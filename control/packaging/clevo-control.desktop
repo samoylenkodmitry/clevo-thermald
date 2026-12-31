@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Clevo Control
+Comment=Switch CPU and fan modes or choose the next EFI boot entry
+Icon=clevo-control
+Exec=/usr/local/bin/clevo-control
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=CPU;Fans;EFI;Boot;Reboot;Cooling;
+StartupNotify=false

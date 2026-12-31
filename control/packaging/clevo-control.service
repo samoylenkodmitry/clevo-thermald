@@ -1,0 +1,32 @@
+[Unit]
+Description=Clevo Control CPU and fan policy and one-time EFI boot selection
+After=systemd-modules-load.service cpupower.service thermal-throttle.service clevo-thermald.service
+Conflicts=thermal-throttle.service clevo-thermald.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+Environment=CONTROL_UID=@UID@
+Environment=SYSTEMCTL_SKIP_AUTO_KEXEC=1 SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1
+ExecStart=/usr/local/libexec/clevo-controld
+ExecStopPost=/usr/local/libexec/clevo-controld recover
+RuntimeDirectory=clevo-control
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+WatchdogSec=15s
+TimeoutStartSec=20s
+TimeoutStopSec=12s
+Restart=on-failure
+RestartSec=4s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

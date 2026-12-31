@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clevo Control tray
+Comment=Show the cooling mode in the system tray
+Icon=clevo-control
+Exec=/usr/local/bin/clevo-control --tray
+Terminal=false
+StartupNotify=false
