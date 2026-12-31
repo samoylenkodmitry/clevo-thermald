@@ -1,3 +1,4 @@
+mod alerts;
 mod model;
 mod panel;
 mod tray;

@@ -1,4 +1,4 @@
-use clevo_control::{Mode, PANEL_TITLE, Reply, Request, request};
+use clevo_control::{Mode, PANEL_TITLE, Reply, Request, Status, request};
 use ksni::blocking::TrayMethods;
 use std::{process::Command, thread, time::Duration};
 
@@ -31,9 +31,9 @@ fn open() {
         }
     });
 }
-fn mode() -> Option<Mode> {
+fn status() -> Option<Status> {
     if let Ok(Reply::State(s)) = request(&Request::Status) {
-        Some(s.mode)
+        Some(s)
     } else {
         None
     }
@@ -107,10 +107,14 @@ impl ksni::Tray for Tray {
     }
 }
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let handle = Tray(mode()).spawn()?;
+    let handle = Tray(status().map(|s| s.mode)).spawn()?;
+    let mut alerts = crate::alerts::Alerts::default();
     loop {
-        thread::sleep(Duration::from_secs(4));
-        let current = mode();
+        thread::sleep(Duration::from_secs(1));
+        let current = status().map(|s| {
+            alerts.observe(&s);
+            s.mode
+        });
         if handle.update(|this| this.0 = current).is_none() {
             return Err("Tray closed".into());
         }

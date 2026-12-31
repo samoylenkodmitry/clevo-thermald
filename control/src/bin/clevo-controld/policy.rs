@@ -13,7 +13,7 @@ const GPU: &[(u16, u8)] = &[
     (84, 50),
     (85, 55),
     (87, 85),
-    (89, 185),
+    (89, 130),
     (90, 255),
 ];
 
@@ -64,8 +64,10 @@ fn smooth(values: &mut VecDeque<u32>, sample: u32, window: usize) -> u32 {
 pub struct Policy {
     temps: VecDeque<u32>,
     loads: VecDeque<u32>,
-    stage: usize,
-    idle: u32,
+    pub stage: usize,
+    pub idle: u32,
+    pub busy: u32,
+    pub average: u16,
     demand: u32,
     high: u32,
     low: u32,
@@ -75,11 +77,11 @@ pub struct Policy {
     prev: Plan,
 }
 impl Policy {
-    fn park(&mut self, busy: u32) {
+    fn park(&mut self, busy: u32, seconds: u32) {
         let s = self.stage;
         let active = busy * THREADS[s];
         if s > 0 && active >= RESTORE_AT[s] {
-            self.demand += 1;
+            self.demand = self.demand.saturating_add(seconds);
             if self.demand >= 5 || ((s == 5 || busy >= 85) && self.demand >= 2) {
                 self.stage -= 1;
             }
@@ -87,12 +89,12 @@ impl Policy {
             self.demand = 0
         }
         if s < 5 && active <= PARK_BELOW[s] {
-            self.idle += 1;
+            self.idle += seconds;
             if self.idle >= PARK_SECS[s] {
                 self.stage += 1;
             }
         } else {
-            self.idle = self.idle.saturating_sub(2)
+            self.idle = self.idle.saturating_sub(2 * seconds)
         }
         if self.stage != s {
             self.loads.clear();
@@ -100,11 +102,31 @@ impl Policy {
             self.demand = 0;
         }
     }
-    pub fn tick(&mut self, mode: Mode, cpu: Option<u16>, gpu: Option<u16>, busy: u32) -> Plan {
+    #[cfg(test)]
+    fn tick(&mut self, mode: Mode, cpu: Option<u16>, gpu: Option<u16>, busy: u32) -> Plan {
+        self.update(mode, cpu, gpu, false, busy, 1)
+    }
+    pub fn update(
+        &mut self,
+        mode: Mode,
+        cpu: Option<u16>,
+        gpu: Option<u16>,
+        asleep: bool,
+        busy: u32,
+        elapsed: u64,
+    ) -> Plan {
+        // Elapsed time controls dwell and idle credit, never sensor sample counts.
+        let seconds = match elapsed {
+            1..=5 => elapsed as u32,
+            _ => 1,
+        };
+        let first = self.temps.is_empty();
         let mut p = self.prev;
         let t = cpu.unwrap_or(1200);
         let avg = smooth(&mut self.temps, t.into(), 10) as u16;
         let load = smooth(&mut self.loads, busy.min(100), 3);
+        self.busy = load;
+        self.average = avg;
         if t >= 950 {
             self.hot = true
         } else if t < 900 {
@@ -125,15 +147,15 @@ impl Policy {
                 limited: self.hot,
             };
         } else {
-            self.park(load);
+            self.park(load, seconds);
             p.threads = THREADS[self.stage];
             if load > 50 && t < 860 {
-                self.high += 1
+                self.high = self.high.saturating_add(seconds)
             } else {
                 self.high = 0
             }
             if load < 26 {
-                self.low += 1
+                self.low = self.low.saturating_add(seconds)
             } else {
                 self.low = 0
             }
@@ -142,25 +164,45 @@ impl Policy {
             } else if self.high >= 3 {
                 p.boost = true
             }
+            // Each P-state has its own thermal release point. In particular,
+            // a hot CPU must never climb from 2.2 GHz to 2.8 GHz until cool.
             let want = if load < 30 || t >= 900 {
                 2200
             } else if avg < 820 {
                 3500
-            } else if avg >= 860 || (avg <= 840 && p.mhz == 2200) {
-                2800
             } else {
-                p.mhz
+                match p.mhz {
+                    3500 if avg >= 860 => 2800,
+                    2800 if avg >= 900 => 2200,
+                    2200 if avg <= 840 => 2800,
+                    level => level,
+                }
             };
-            if self.pending != want {
+            if self.pending != want || want == p.mhz {
                 self.pending = want;
                 self.dwell = 0;
             }
-            self.dwell += 1;
-            if self.dwell >= 3 || t >= 900 {
-                p.mhz = want;
+            if want != p.mhz {
+                self.dwell += seconds;
+                if self.dwell >= 3 || t >= 900 {
+                    p.mhz = want;
+                    self.dwell = 0;
+                }
             }
-            let c = slew(p.fans.0, curve(avg / 10, CPU));
-            let g = slew(p.fans.1, curve(gpu.unwrap_or(900) / 10, GPU));
+            // On a cool start use the measured curve immediately. Keep the
+            // normal gradual ramp down on a hot switch from maximum fans.
+            let c_target = curve(avg / 10, CPU);
+            let c = if first && t < 900 {
+                c_target
+            } else {
+                slew(p.fans.0, c_target)
+            };
+            let g_target = curve(gpu.unwrap_or(900) / 10, GPU);
+            let g = if first && gpu.is_some_and(|temp| temp < 850) {
+                g_target
+            } else {
+                slew(p.fans.1, g_target)
+            };
             p.fans = (
                 if self.hot {
                     255
@@ -170,12 +212,13 @@ impl Policy {
                     c
                 },
                 match gpu {
+                    _ if asleep => GPU[0].1,
                     None | Some(900..) => 255,
                     Some(890..) => g.max(185),
                     _ => g,
                 },
             );
-            p.limited = self.hot || gpu.is_none_or(|t| t >= 900);
+            p.limited = self.hot || (!asleep && gpu.is_none_or(|t| t >= 900));
         }
         if cpu.is_none() {
             p.fans = (255, 255);
@@ -253,5 +296,89 @@ mod tests {
         let plan = policy.tick(Mode::Silent, Some(750), None, 1);
         assert_eq!(plan.fans.1, 255);
         assert!(plan.limited);
+    }
+
+    #[test]
+    fn idle_credit_and_fast_recovery_use_elapsed_time() {
+        let mut p = Policy {
+            stage: 3,
+            idle: 40,
+            ..Default::default()
+        };
+        p.park(15, 2);
+        assert_eq!(p.idle, 36);
+        for _ in 0..8 {
+            p.park(2, 3);
+        }
+        assert_eq!(p.stage, 4);
+        p.park(45, 1);
+        assert_eq!(p.stage, 4);
+        p.park(45, 4);
+        assert_eq!(p.stage, 3);
+        p.park(95, 2);
+        assert_eq!(p.stage, 2);
+        let mut p = Policy {
+            stage: 4,
+            ..Default::default()
+        };
+        p.update(Mode::Silent, Some(700), Some(600), false, 0, 600);
+        assert_eq!(p.idle, 1);
+        for _ in 0..88 {
+            p.park(1, 1);
+        }
+        assert_eq!(p.stage, 4);
+        p.park(1, 1);
+        assert_eq!(p.stage, 5);
+        p.park(35, 1);
+        assert_eq!(p.stage, 5);
+        p.park(35, 1);
+        assert_eq!(p.stage, 4);
+    }
+    #[test]
+    fn clock_cap_must_wait_for_cooldown() {
+        let mut p = Policy::default();
+        for _ in 0..12 {
+            p.tick(Mode::Silent, Some(750), Some(600), 60);
+        }
+        assert_eq!(p.prev.mhz, 3500);
+        p.tick(Mode::Silent, Some(900), Some(600), 60);
+        assert_eq!(p.prev.mhz, 2200);
+        // High load cannot undo the temperature cap at 88 C.
+        let mut p = Policy::default();
+        for _ in 0..15 {
+            assert_eq!(p.tick(Mode::Silent, Some(880), Some(600), 60).mhz, 2200);
+        }
+        for _ in 0..14 {
+            p.tick(Mode::Silent, Some(840), Some(600), 60);
+        }
+        assert_eq!(p.prev.mhz, 2800);
+        for _ in 0..14 {
+            p.tick(Mode::Silent, Some(810), Some(600), 60);
+        }
+        assert_eq!(p.prev.mhz, 3500);
+        for _ in 0..15 {
+            p.tick(Mode::Silent, Some(890), Some(600), 60);
+        }
+        assert_eq!(p.prev.mhz, 2800);
+        assert!(!p.prev.boost);
+    }
+    #[test]
+    fn quiet_targets_and_gpu_sleep() {
+        // The 185 guard uses the raw reading at 89, not the interpolation knot.
+        assert_eq!(curve(88, GPU), 107);
+        let mut p = Policy::default();
+        let initial = p.tick(Mode::Silent, Some(700), Some(550), 5);
+        assert_eq!(initial.fans, (45, 38));
+        for _ in 0..15 {
+            p.tick(Mode::Silent, Some(900), Some(840), 40);
+        }
+        assert_eq!(p.prev.fans, (55, 50));
+        assert_eq!(p.tick(Mode::Silent, Some(900), Some(850), 40).fans.1, 55);
+        assert_eq!(p.tick(Mode::Silent, Some(900), Some(890), 40).fans.1, 185);
+        assert_eq!(p.tick(Mode::Silent, Some(900), Some(900), 40).fans.1, 255);
+        let sleeping = p.update(Mode::Silent, Some(700), None, true, 0, 1);
+        assert_eq!(sleeping.fans.1, 38);
+        assert!(!sleeping.limited);
+        assert_eq!(p.tick(Mode::Silent, Some(700), None, 0).fans.1, 255);
     }
 }

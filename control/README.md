@@ -12,15 +12,33 @@ the icon for the mode switches.
 * **Silent** adapts fan speed and CPU limits to temperature and load. After
   sustained idle time it parks cores in pairs of hardware threads. It restores
   them as demand rises. The minimum is one physical core.
-* **Load and fast** runs both fans at full duty and keeps 32 threads online.
+* **Loud and fast** runs both fans at full duty and keeps 32 threads online.
   It requests the highest CPU P-state and permits boost. At 95 C the service
   cuts boost and requests 2.8 GHz. At 98 C it requests 2.2 GHz. Boost can resume
   below 90 C. Hardware protection stays active.
 
 The selection lasts until the next boot. The machine starts in Silent.
 The system service remembers the choice in /run across service restarts.
-The panel shows the CPU temperature from k10temp and GPU temperature from
-the embedded controller. Fan RPM values are estimates from its speed counters.
+The panel shows the hottest valid k10temp reading and the GPU temperature
+from the embedded controller. Its speed counters provide estimated fan RPM.
+Silent uses minimum airflow for a suspended GPU. Missing data from an active
+GPU triggers full GPU fan speed. The service never invokes nvidia-smi.
+
+Silent uses the original idle timings and waits for a sustained load before
+enabling boost. At 86 C it disables boost. At 90 C it immediately requests
+2.2 GHz. With sustained demand it can move to 2.8 GHz once the smoothed
+temperature reaches 84 C or lower. Full speed requires a smoothed reading
+below 82 C.
+
+The quiet fan targets at CPU 90 C and GPU 85 C are both 55 out of 255.
+Silent requests stronger CPU cooling at 94 C and full cooling at 95 C.
+The old controller used 96 C and two readings at 98 C. The GPU uses stronger
+cooling at 89 C and full cooling on the first 90 C reading.
+
+The service publishes the current core stage and fan duty in
+`/run/thermal-throttle-core-stage` for the existing idle monitors.
+The tray reports thermal events. When the CPU is warm and busy, it samples
+which process has the highest CPU use every ten seconds for these alerts.
 
 ## Choose a one-time boot
 
@@ -56,7 +74,7 @@ clevo-control --tray &
 clevo-control
 ```
 
-Use `./install.sh --fast` to start in Load and fast for this boot. Quit the old
+Use `./install.sh --fast` to start in Loud and fast for this boot. Quit the old
 tray and panel before an upgrade. The installer builds locally, checks the
 hardware and installs the service with sudo. It disables thermal-throttle.service
 and clevo-thermald.service if present. It leaves the old scripts on disk.

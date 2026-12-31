@@ -1,7 +1,7 @@
 # clevo-thermald
 
 For the NH5xAx with the Ryzen 9 3950X, see [Clevo Control](control/README.md).
-Its Cranpose panel switches between Silent and Load and fast. It can also set
+Its Cranpose panel switches between Silent and Loud and fast. It can also set
 a one-time EFI boot entry. Its system service replaces the shell controller.
 Use the installer in `control/` for that version. The instructions below cover
 the original shell controller.

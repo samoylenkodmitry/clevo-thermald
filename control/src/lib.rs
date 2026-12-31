@@ -19,13 +19,17 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Silent => "Silent",
-            Self::Fast => "Load and fast",
+            Self::Fast => "Loud and fast",
         }
     }
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Status {
+    pub busy: u32,
+    pub avg_cpu: u16,
+    pub gpu_asleep: bool,
     pub mode: Mode,
     pub cpu: Option<u16>, // tenths of a degree
     pub gpu: Option<u16>,

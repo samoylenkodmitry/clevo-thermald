@@ -130,7 +130,15 @@ fn cooling(status: Option<Status>, enabled: bool) {
         move || {
             metric("CPU", temp(s.cpu), rpm(s.cpu_rpm));
             Spacer(m().width(1.).height(48.).background(LINE));
-            metric("GPU", temp(s.gpu), rpm(s.gpu_rpm));
+            metric(
+                "GPU",
+                if s.gpu_asleep {
+                    "Asleep".into()
+                } else {
+                    temp(s.gpu)
+                },
+                rpm(s.gpu_rpm),
+            );
             Spacer(m().width(1.).height(48.).background(LINE));
             metric(
                 "THREADS",

@@ -173,13 +173,26 @@ fn temperature() -> Option<u16> {
         .ok()?
         .flatten()
         .find(|d| read(d.path().join("name")).is_ok_and(|v| v == "k10temp"))?;
-    let value = read(hw.path().join("temp1_input"))
+    hottest(hw.path().as_path())
+}
+
+fn hottest(hw: &Path) -> Option<u16> {
+    fs::read_dir(hw)
         .ok()?
-        .parse::<u32>()
-        .ok()?;
-    (1000..=130000)
-        .contains(&value)
-        .then_some((value / 100) as u16)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let channel = name
+                .to_str()?
+                .strip_prefix("temp")?
+                .strip_suffix("_input")?;
+            channel.parse::<u32>().ok()?;
+            let value = read(entry.path()).ok()?.parse::<u32>().ok()?;
+            (1000..=130000)
+                .contains(&value)
+                .then_some((value / 100) as u16)
+        })
+        .max()
 }
 fn rpm(hi: u8, lo: u8) -> Option<u32> {
     let raw = u16::from_be_bytes([hi, lo]);
@@ -191,6 +204,7 @@ pub struct Sensors {
     pub gpu: Option<u16>,
     pub cpu_rpm: Option<u32>,
     pub gpu_rpm: Option<u32>,
+    pub asleep: bool,
     pub busy: u32,
 }
 fn telemetry(text: &str) -> Option<Sensors> {
@@ -227,12 +241,20 @@ impl Device {
             .and_then(|text| telemetry(&text))
             .unwrap_or_default();
         result.cpu = temperature();
+        result.asleep = read("/sys/bus/pci/devices/0000:07:00.0/power/runtime_status")
+            .is_ok_and(|v| v == "suspended");
+        if result.asleep {
+            result.gpu = None;
+        }
         if let Some((idle, total)) = self.sample.replace(now) {
             let all = now.1.saturating_sub(total);
             result.busy =
                 (all.saturating_sub(now.0.saturating_sub(idle)) * 100 / all.max(1)) as u32;
         }
         Ok(result)
+    }
+    pub fn duty(&self) -> (u8, u8) {
+        self.last_fans.unwrap_or_default()
     }
     pub fn apply(&mut self, p: Plan) -> io::Result<()> {
         self.ticks = self.ticks.wrapping_add(1);
@@ -242,6 +264,8 @@ impl Device {
                 || y.abs_diff(g) >= 8
                 || (c == 255 && x != 255)
                 || (g == 255 && y != 255)
+                || (c >= 190 && x < 190)
+                || (g >= 185 && y < 185)
         }) || self.ticks.is_multiple_of(30)
         {
             fans(c, g)?;
@@ -254,7 +278,7 @@ impl Device {
         }
         if changed {
             online(p.threads)?;
-            self.sample = None;
+            self.sample = Some(cpu_sample()?);
         }
         if changed || old.is_none_or(|v| v.mhz != p.mhz) {
             cap(p.threads, p.mhz)?;
@@ -317,5 +341,21 @@ mod tests {
         assert_eq!(t.gpu, Some(800));
         assert!(telemetry("Error").is_none());
         assert!(telemetry("{0x01}").is_none());
+    }
+
+    #[test]
+    fn uses_hottest_valid_core_or_package_sensor() {
+        let dir = std::env::temp_dir().join(format!("clevo-sensors-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (name, v) in [
+            ("temp1_input", "68125"),
+            ("temp3_input", "incorrect"),
+            ("temp4_input", "88125"),
+            ("temp1_max", "99000"),
+        ] {
+            fs::write(dir.join(name), v).unwrap();
+        }
+        assert_eq!(hottest(&dir), Some(881));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -124,6 +124,7 @@ impl Preview {
                 boost: true,
                 max_mhz: 3500,
                 limited: false,
+                ..Default::default()
             },
             fw,
         }

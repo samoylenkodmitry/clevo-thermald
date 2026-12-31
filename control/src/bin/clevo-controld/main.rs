@@ -70,6 +70,37 @@ fn notify(msg: &str) {
         let _ = s.send_to_addr(msg.as_bytes(), &dest);
     }
 }
+// Keep existing idle-tuning monitors usable after the change of service.
+// The status file is nonessential. A logging failure must not stop cooling.
+fn stage_file(status: &Status, policy: &policy::Policy, (cpu, gpu): (u8, u8)) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const STAGE: &str = "/run/thermal-throttle-core-stage";
+    let n = status.threads;
+    let profile = format!("{}C/{n}T", n / 2);
+    let temp = status.cpu.unwrap_or_default() / 10;
+    let gpu_temp = status
+        .gpu
+        .map_or_else(|| "unknown".to_owned(), |t| (t / 10).to_string());
+    let line = format!(
+        "stage={} profile={profile} online=0-{} busy={} active_threads_x100={} idle_credit_s={} cpu_c={temp} gpu_c={gpu_temp} cpu_fan_pwm={cpu} gpu_fan_pwm={gpu}\n",
+        policy.stage,
+        n - 1,
+        policy.busy,
+        policy.busy * n,
+        policy.idle
+    );
+    let tmp = "/run/.thermal-throttle-core-stage.tmp";
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(tmp)?;
+    f.write_all(line.as_bytes())?;
+    f.set_permissions(fs::Permissions::from_mode(0o644))?;
+    fs::rename(tmp, STAGE)
+}
+
 fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("recover") => return hardware::recover(),
@@ -112,14 +143,30 @@ fn main() -> io::Result<()> {
             }
         }
     });
+    let clock = Instant::now();
+    let mut previous = 0;
     let mut first = true;
+    let mut last_plan = None;
+    let mut reported = false;
     let mut pending = None;
     loop {
         let start = Instant::now();
         let sensor = device.read()?;
-        let plan = policy.tick(mode, sensor.cpu, sensor.gpu, sensor.busy);
+        let now = clock.elapsed().as_secs();
+        let plan = policy.update(
+            mode,
+            sensor.cpu,
+            sensor.gpu,
+            sensor.asleep,
+            sensor.busy,
+            now - previous,
+        );
+        previous = now;
         device.apply(plan)?;
-        *state.lock().unwrap() = Status {
+        let status = Status {
+            busy: policy.busy,
+            avg_cpu: policy.average,
+            gpu_asleep: sensor.asleep,
             mode,
             cpu: sensor.cpu,
             gpu: sensor.gpu,
@@ -130,6 +177,27 @@ fn main() -> io::Result<()> {
             max_mhz: plan.mhz,
             limited: plan.limited,
         };
+        let transition = (plan.threads, plan.boost, plan.mhz, plan.limited);
+        if last_plan != Some(transition) {
+            eprintln!(
+                "{}  {} threads, boost {}, {} MHz, CPU {:?} GPU {:?} (tenths C), thermal limit {}",
+                mode.label(),
+                plan.threads,
+                plan.boost,
+                plan.mhz,
+                status.cpu,
+                status.gpu,
+                plan.limited
+            );
+            last_plan = Some(transition);
+        }
+        if let Err(err) = stage_file(&status, &policy, device.duty())
+            && !reported
+        {
+            eprintln!("Stage file unavailable: {err}");
+            reported = true;
+        }
+        *state.lock().unwrap() = status;
         if first {
             notify("READY=1");
             first = false;
