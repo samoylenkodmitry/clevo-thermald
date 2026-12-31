@@ -24,16 +24,27 @@ from the embedded controller. Its speed counters provide estimated fan RPM.
 Silent uses minimum airflow for a suspended GPU. Missing data from an active
 GPU triggers full GPU fan speed. The service never invokes nvidia-smi.
 
-Silent uses the original idle timings and waits for a sustained load before
-enabling boost. At 86 C it disables boost. At 90 C it immediately requests
+Silent uses the original idle timings. On rising demand it restores cores
+first. Boost requires three seconds above 50 percent load with all cores
+online. At 86 C it disables boost. At 90 C it immediately requests
 2.2 GHz. With sustained demand it can move to 2.8 GHz once the smoothed
 temperature reaches 84 C or lower. Full speed requires a smoothed reading
 below 82 C.
 
-The quiet fan targets at CPU 90 C and GPU 85 C are both 55 out of 255.
-Silent requests stronger CPU cooling at 94 C and full cooling at 95 C.
-The old controller used 96 C and two readings at 98 C. The GPU uses stronger
-cooling at 89 C and full cooling on the first 90 C reading.
+Silent follows the original samarch CPU fan curve. It averages ten readings.
+A brief rise to 95 C leaves the fan on this curve. A sustained average of
+95 C sets a target of 151 out of 255. At 96 C a single reading raises the
+fan to at least 190. Two consecutive readings at or above 98 C request
+full speed. When the spike ends, the fan can slow by seven steps per
+reading. A missing CPU reading immediately sets both fans to full speed.
+
+[AMD lists 95 C as the maximum operating temperature for the Ryzen 9 3950X](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-3000-series/amd-ryzen-9-3950x.html).
+The 95 C alert remains active until the hottest reading falls below 90 C.
+The 98 C fan setting exceeds this rating. The controller leaves hardware
+thermal protection enabled.
+
+The GPU fan target at 85 C is 55 out of 255. The GPU uses stronger cooling
+at 89 C and full cooling on the first 90 C reading.
 
 The service publishes the current core stage and fan duty in
 `/run/thermal-throttle-core-stage` for the existing idle monitors.

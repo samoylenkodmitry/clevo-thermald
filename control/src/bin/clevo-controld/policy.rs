@@ -6,7 +6,16 @@ const THREADS: [u32; 6] = [32, 24, 16, 8, 4, 2];
 const PARK_SECS: [u32; 6] = [15, 30, 45, 60, 90, 0];
 const PARK_BELOW: [u32; 6] = [200, 150, 125, 70, 40, 0];
 const RESTORE_AT: [u32; 6] = [0, 700, 500, 300, 170, 70];
-const CPU: &[(u16, u8)] = &[(55, 42), (85, 48), (90, 55), (93, 75), (94, 190), (95, 255)];
+// The original thermal-throttle curve uses whole degrees of the ten-sample mean.
+const CPU: &[(u16, u8)] = &[
+    (55, 42),
+    (85, 48),
+    (90, 55),
+    (93, 75),
+    (96, 190),
+    (98, 235),
+    (99, 255),
+];
 const GPU: &[(u16, u8)] = &[
     (60, 38),
     (78, 45),
@@ -123,6 +132,9 @@ impl Policy {
         let first = self.temps.is_empty();
         let mut p = self.prev;
         let t = cpu.unwrap_or(1200);
+        // Check the previous reading before adding this sample. A late tick
+        // is still only one reading. Missing sensors override both fans below.
+        let cpu_emergency = t >= 980 && self.temps.back().is_some_and(|&prev| prev >= 980);
         let avg = smooth(&mut self.temps, t.into(), 10) as u16;
         let load = smooth(&mut self.loads, busy.min(100), 3);
         self.busy = load;
@@ -149,7 +161,9 @@ impl Policy {
         } else {
             self.park(load, seconds);
             p.threads = THREADS[self.stage];
-            if load > 50 && t < 860 {
+            // A burst can saturate a few online cores. Restore cores first
+            // and require fresh samples at the full count before boosting.
+            if self.prev.threads == THREADS[0] && self.stage == 0 && load > 50 && t < 860 {
                 self.high = self.high.saturating_add(seconds)
             } else {
                 self.high = 0
@@ -159,7 +173,7 @@ impl Policy {
             } else {
                 self.low = 0
             }
-            if t >= 860 || self.low >= 8 {
+            if self.stage != 0 || t >= 860 || self.low >= 8 {
                 p.boost = false
             } else if self.high >= 3 {
                 p.boost = true
@@ -189,14 +203,10 @@ impl Policy {
                     self.dwell = 0;
                 }
             }
-            // On a cool start use the measured curve immediately. Keep the
-            // normal gradual ramp down on a hot switch from maximum fans.
+            // Start from the script's quiet floor. Raw readings bypass the
+            // normal ramp at 96 C, independently of the 95 C thermal alert.
             let c_target = curve(avg / 10, CPU);
-            let c = if first && t < 900 {
-                c_target
-            } else {
-                slew(p.fans.0, c_target)
-            };
+            let c = slew(if first { CPU[0].1 } else { p.fans.0 }, c_target);
             let g_target = curve(gpu.unwrap_or(900) / 10, GPU);
             let g = if first && gpu.is_some_and(|temp| temp < 850) {
                 g_target
@@ -204,9 +214,9 @@ impl Policy {
                 slew(p.fans.1, g_target)
             };
             p.fans = (
-                if self.hot {
+                if cpu_emergency {
                     255
-                } else if t >= 940 {
+                } else if t >= 960 {
                     c.max(190)
                 } else {
                     c
@@ -261,12 +271,91 @@ mod tests {
                 assert_eq!(cool.fans, (255, 255));
             }
             let hot = p.tick(mode, Some(950), Some(900), 99);
-            assert_eq!(hot.fans, (255, 255));
+            assert_eq!(hot.fans.1, 255);
             assert!(!hot.boost);
             assert!(hot.limited);
             let missing = p.tick(mode, None, None, 99);
             assert_eq!(missing.mhz, 2200);
             assert_eq!(missing.fans, (255, 255));
+        }
+    }
+
+    #[test]
+    fn silent_spikes_through_95_use_the_smoothed_curve() {
+        let mut p = Policy::default();
+        for _ in 0..10 {
+            p.tick(Mode::Silent, Some(800), Some(700), 70);
+        }
+        for temp in [940, 950, 959] {
+            let plan = p.tick(Mode::Silent, Some(temp), Some(700), 70);
+            assert!(plan.fans.0 <= 48);
+            assert_eq!(plan.mhz, 2200);
+            assert!(!plan.boost);
+        }
+        assert!(p.prev.limited);
+        // Sustained heat still moves the mean along the old curve.
+        for temp in [930, 940, 950] {
+            for _ in 0..15 {
+                p.tick(Mode::Silent, Some(temp), Some(700), 70);
+            }
+            assert_eq!(p.prev.fans.0, curve(temp / 10, CPU));
+        }
+        assert_eq!(p.prev.fans.0, 151);
+    }
+
+    #[test]
+    fn silent_requires_two_consecutive_98_readings_and_releases_without_a_latch() {
+        let mut p = Policy::default();
+        for _ in 0..10 {
+            p.tick(Mode::Silent, Some(800), Some(670), 30);
+        }
+        for (temp, expected) in [
+            (960, 190),
+            (970, 190),
+            (990, 190),
+            (979, 190),
+            (980, 190),
+            (980, 255),
+            (950, 248),
+            (920, 241),
+        ] {
+            let plan = p.update(Mode::Silent, Some(temp), Some(670), false, 30, 4);
+            assert_eq!(plan.fans.0, expected, "temperature {temp}");
+            assert!(plan.limited);
+        }
+    }
+
+    #[test]
+    fn silent_start_and_missing_sensor() {
+        let mut p = Policy::default();
+        assert_eq!(p.tick(Mode::Silent, Some(950), Some(670), 0).fans.0, 62);
+        let mut p = Policy::default();
+        assert_eq!(p.tick(Mode::Silent, Some(990), Some(670), 0).fans.0, 190);
+        let missing = p.tick(Mode::Silent, None, Some(670), 0);
+        assert_eq!(missing.fans, (255, 255));
+        assert!(missing.limited);
+        assert!(!missing.boost);
+        assert_eq!(missing.mhz, 2200);
+    }
+
+    #[test]
+    fn silent_restores_cores_before_enabling_boost() {
+        for stage in [3, 4] {
+            let mut p = Policy {
+                stage,
+                ..Default::default()
+            };
+            for _ in 0..(stage * 5) {
+                let plan = p.tick(Mode::Silent, Some(805), Some(670), 65);
+                assert!(!plan.boost);
+            }
+            assert_eq!(p.prev.threads, 32);
+            for expected in [false, false, true] {
+                assert_eq!(
+                    p.tick(Mode::Silent, Some(805), Some(670), 65).boost,
+                    expected
+                );
+            }
         }
     }
 
