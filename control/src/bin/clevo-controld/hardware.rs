@@ -2,7 +2,7 @@
 use super::policy::Plan;
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     process::Command,
 };
@@ -16,12 +16,26 @@ fn write(path: impl AsRef<Path>, value: impl ToString) -> io::Result<()> {
     fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .and_then(|mut file| writeln!(file, "{}", value.to_string()))
+        // acpi_call interprets each write as a new command. A separate newline
+        // write would replace the result with AE_BAD_PARAMETER.
+        .and_then(|mut file| file.write_all(format!("{}\n", value.to_string()).as_bytes()))
         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
 fn acpi(args: &str) -> io::Result<String> {
     write("/proc/acpi/call", format!("\\_SB.WMI.WMBB 0x0 {args}"))?;
-    let r = read("/proc/acpi/call")?.trim_end_matches('\0').to_owned();
+    acpi_reply(fs::File::open("/proc/acpi/call")?)
+}
+
+fn acpi_reply(mut input: impl Read) -> io::Result<String> {
+    // acpi_call returns EOF if the first buffer cannot hold the whole reply.
+    // read_to_string starts with 32 bytes for zero-length proc files.
+    let mut buf = [0; 4096];
+    let len = input.read(&mut buf)?;
+    let r = std::str::from_utf8(&buf[..len])
+        .map_err(io::Error::other)?
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
     if r.starts_with("Error") || r.is_empty() {
         return Err(io::Error::other(format!("EC command failed: {r}")));
     }
@@ -86,11 +100,28 @@ fn boost(on: bool) -> io::Result<()> {
     write(format!("{CPUS}/cpufreq/boost"), u8::from(on))
 }
 fn cap(n: u32, mhz: u32) -> io::Result<()> {
-    for i in 0..n {
-        let path = format!("{CPUS}/cpufreq/policy{i}/scaling_max_freq");
-        write(&path, mhz * 1000)?;
-        if read(&path)? != (mhz * 1000).to_string() {
-            return Err(io::Error::other(format!("Clock cap mismatch on CPU {i}")));
+    // CPU frequency QoS workers can update scaling_max_freq after write returns.
+    // Submit the complete batch before checking any policy.
+    let target = (mhz * 1000).to_string();
+    let paths: Vec<_> = (0..n)
+        .map(|i| format!("{CPUS}/cpufreq/policy{i}/scaling_max_freq"))
+        .collect();
+    for path in &paths {
+        write(path, &target)?;
+    }
+    let start = std::time::Instant::now();
+    for path in paths {
+        loop {
+            let actual = read(&path)?;
+            if actual == target {
+                break;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                return Err(io::Error::other(format!(
+                    "{path} stayed at {actual}, expected {target}"
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     Ok(())
@@ -253,6 +284,31 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_proc_response_must_fit_in_first_read() {
+        struct ProcReply(Vec<u8>);
+        impl Read for ProcReply {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let size = self.0.len();
+                if buf.len() < size {
+                    return Ok(0);
+                }
+                buf[..size].copy_from_slice(&self.0);
+                self.0.clear();
+                Ok(size)
+            }
+        }
+        let raw = format!(
+            "{{0x00, 0x00, 0x01, 0xda, 0x01, 0x96, {}0x40, {}\0",
+            "0x00, ".repeat(15),
+            "0x00, ".repeat(20)
+        );
+        let text = acpi_reply(ProcReply(raw.into_bytes())).unwrap();
+        let data = telemetry(&text).unwrap();
+        assert_eq!(data.gpu, Some(640));
+        assert_eq!(data.cpu_rpm, Some(4549));
+        assert!(acpi_reply(ProcReply(b"Error: AE_BAD_PARAMETER\0".to_vec())).is_err());
+    }
     #[test]
     fn decodes_ec_bytes() {
         let t=telemetry("{0x00, 0x00, 0x01, 0xda, 0x01, 0x96, 0x00, 0x00, 0x00, 0x75, 0x49, 0x30, 0x00, 0x00, 0x00, 0x00, 0x75, 0x46, 0x5f, 0xff, 0x01, 0x50, 0x00").unwrap();
