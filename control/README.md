@@ -80,6 +80,11 @@ hardware and installs the service with sudo. It disables thermal-throttle.servic
 and clevo-thermald.service if present. It leaves the old scripts on disk.
 Do not run other fan writers while the service is active.
 
+With an existing service, `./install.sh --panel-only` updates the desktop
+launcher and tray for your account without sudo. The controller keeps its
+installed policy until you run `./install.sh`. On XFCE, the user launcher
+also provides the **Update cooling service** action for that step.
+
 The installer places the launcher in the user's applications directory and the
 tray entry in the user's XDG autostart directory. The service runs as root.
 Only install for an account that you trust to control cooling and request a
